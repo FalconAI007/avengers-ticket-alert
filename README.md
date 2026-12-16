@@ -33,3 +33,17 @@ GitHub's scheduler often runs late (sometimes 10–20 min under load). For a clo
 - **BOOKING OPEN** (urgent): new matching shows, with date, time, cinema, format and seat status.
 - **Ticket monitor can't reach District**: 3 runs in a row failed (for example blocked or site changed).
 - **Ticket monitor is working again**: it recovered.
+
+## Phone version (what's actually used)
+
+District and PVR block GitHub's and Cloudflare's servers (HTTP 403), but answer a phone's normal connection. So the monitor runs on an Android phone in Termux, every ~15 minutes, checking PVR's own API and District. See `phone/`.
+
+1. Install **Termux** and **Termux:API** from F-Droid (both from the same place; the Play Store Termux is outdated). Open Termux:API once.
+2. In Termux run:
+   ```
+   curl -fsSL https://raw.githubusercontent.com/FalconAI007/avengers-ticket-alert/main/phone/setup.sh -o setup.sh && bash setup.sh
+   ```
+   Enter your ntfy topic when asked. It sends a test notification and schedules the check.
+3. Android Settings → Apps → Termux → Battery → **Unrestricted** (so Android doesn't delay the checks).
+
+Log: `cat ~/avengers/log.txt`. Stop after 25 Dec: `termux-job-scheduler --cancel --job-id 4242`.
