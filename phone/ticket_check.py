@@ -183,10 +183,36 @@ def notify(title, message, priority="high", click=None, tags="tickets"):
     http(f"https://ntfy.sh/{t}", data=message.encode("utf-8"), headers=headers, timeout=20)
 
 
+def status_requested(state):
+    """True if someone sent 'status' to the topic (from the ntfy app) since the last poll."""
+    t = topic()
+    if not t:
+        return False
+    since = state.get("ntfy_since") or "15m"
+    try:
+        _, body = http(f"https://ntfy.sh/{t}/json?poll=1&since={since}", timeout=20)
+    except Exception as e:
+        print(f"ntfy poll failed: {e}")
+        return False
+    asked = False
+    for line in body.splitlines():
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        if ev.get("event") != "message":
+            continue
+        state["ntfy_since"] = ev["id"]
+        if not ev.get("title") and (ev.get("message") or "").strip().lower() in ("status", "status?", "?"):
+            asked = True
+    return asked
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--test", action="store_true", help="send a test notification")
     ap.add_argument("--dry", action="store_true", help="no alerts, no state changes")
+    ap.add_argument("--status", action="store_true", help="check now and send a status notification")
     ap.add_argument("--dates", help="comma-separated dates to check instead of 22-25 Dec")
     a = ap.parse_args()
 
@@ -259,7 +285,8 @@ def main():
     state["checks"] = state.get("checks", 0) + 1
     state["failed_checks"] = state.get("failed_checks", 0) + (0 if all(reachable.values()) else 1)
     last = state.get("last_status")
-    if not last or (now - datetime.fromisoformat(last)).total_seconds() >= (STATUS_EVERY_MIN - 5) * 60:
+    asked = a.status or status_requested(state)
+    if asked or not last or (now - datetime.fromisoformat(last)).total_seconds() >= (STATUS_EVERY_MIN - 5) * 60:
         n_found = len(seen)
         title = (f"Ticket monitor: {n_found} matching show{'s' if n_found != 1 else ''} found so far"
                  if n_found else "Ticket monitor OK - no matching shows yet")
@@ -267,7 +294,7 @@ def main():
             title = f"Ticket monitor: {state['failed_checks']} of {state['checks']} checks had errors"
         body = [f"{state['checks']} checks since last status, latest {now.strftime('%I:%M %p').lstrip('0')}"]
         body += [f"{datetime.fromisoformat(d).strftime('%d %b')}: " + " | ".join(v) for d, v in day_notes.items()]
-        notify(title, "\n".join(body), priority="low", tags="information_source", click=PVR_PAGE)
+        notify(title, "\n".join(body), priority="default" if asked else "low", tags="information_source", click=PVR_PAGE)
         state["last_status"] = now.isoformat(timespec="seconds")
         state["checks"], state["failed_checks"] = 0, 0
 

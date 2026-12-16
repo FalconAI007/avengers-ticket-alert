@@ -35,6 +35,13 @@ tail -n 600 log.txt > log.tmp && mv log.tmp log.txt
 EOF
 chmod +x "$APP/run.sh"
 
+# 'tickets' command: check right now and show/send the status.
+cat > "$PREFIX/bin/tickets" <<EOF
+#!/data/data/com.termux/files/usr/bin/bash
+cd "$APP" && python ticket_check.py --status 2>&1 | tee -a log.txt
+EOF
+chmod +x "$PREFIX/bin/tickets"
+
 echo "== First run (sends a test notification)"
 python "$APP/ticket_check.py" --test
 
@@ -45,5 +52,6 @@ termux-job-scheduler --pending
 
 echo
 echo "Done. Look above: the PVR/District lines should say 'ok'."
+echo "Status any time: type  tickets  here, or send the message  status  to your topic in the ntfy app."
 echo "Log of later runs: cat ~/avengers/log.txt"
 echo "To stop it after 25 Dec: termux-job-scheduler --cancel --job-id 4242"

@@ -46,4 +46,6 @@ District and PVR block GitHub's and Cloudflare's servers (HTTP 403), but answer 
    Enter your ntfy topic when asked. It sends a test notification and schedules the check.
 3. Android Settings → Apps → Termux → Battery → **Unrestricted** (so Android doesn't delay the checks).
 
+Status any time: type `tickets` in Termux (instant), or send the message `status` to your topic from the ntfy app (reply within ~8 min).
+
 Log: `cat ~/avengers/log.txt`. Stop after 25 Dec: `termux-job-scheduler --cancel --job-id 4242`.
