@@ -14,23 +14,35 @@ New matches are pushed to ntfy.sh. Uses only the Python standard library.
 
 import argparse
 import json
+import os
 import re
+import subprocess
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import date, datetime
 from pathlib import Path
 
+try:
+    import fcntl          # Termux/Linux
+except ImportError:       # Windows (testing only)
+    fcntl = None
+
 DATES = ["2026-12-22", "2026-12-23", "2026-12-24", "2026-12-25"]
 EARLIEST, LATEST = 9 * 60, 20 * 60
 BLOCKED_ALERT_AFTER = 3
+CHECK_EVERY_MIN = 10       # daemon mode
 STATUS_EVERY_MIN = 60      # quiet "still running" summary this often
 
 HOME = Path.home()
 DIR = Path(__file__).resolve().parent
 STATE_FILE = DIR / "state.json"
 TOPIC_FILE = HOME / ".ntfy_topic"
+LOG_FILE = DIR / "log.txt"
+PID_FILE = DIR / "daemon.pid"
+SINCE_FILE = DIR / "ntfy_since.txt"
 UA = ("Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) "
       "Chrome/131.0.0.0 Mobile Safari/537.36")
 
@@ -183,48 +195,44 @@ def notify(title, message, priority="high", click=None, tags="tickets"):
     http(f"https://ntfy.sh/{t}", data=message.encode("utf-8"), headers=headers, timeout=20)
 
 
-def status_requested(state):
-    """True if someone sent 'status' to the topic (from the ntfy app) since the last poll."""
-    t = topic()
-    if not t:
-        return False
-    since = state.get("ntfy_since") or "15m"
+class _AppendLog:
+    """stdout replacement for the daemon: appends to log.txt (safe to trim)."""
+    def write(self, s):
+        with open(LOG_FILE, "a", encoding="utf-8") as f:
+            f.write(s)
+
+    def flush(self):
+        pass
+
+
+def trim_log():
     try:
-        _, body = http(f"https://ntfy.sh/{t}/json?poll=1&since={since}", timeout=20)
-    except Exception as e:
-        print(f"ntfy poll failed: {e}")
-        return False
-    asked = False
-    for line in body.splitlines():
-        try:
-            ev = json.loads(line)
-        except ValueError:
-            continue
-        if ev.get("event") != "message":
-            continue
-        state["ntfy_since"] = ev["id"]
-        if not ev.get("title") and (ev.get("message") or "").strip().lower() in ("status", "status?", "?"):
-            asked = True
-    return asked
+        if LOG_FILE.exists() and LOG_FILE.stat().st_size > 300_000:
+            lines = LOG_FILE.read_text(encoding="utf-8", errors="replace").splitlines()[-1500:]
+            LOG_FILE.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    except OSError:
+        pass
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--test", action="store_true", help="send a test notification")
-    ap.add_argument("--dry", action="store_true", help="no alerts, no state changes")
-    ap.add_argument("--status", action="store_true", help="check now and send a status notification")
-    ap.add_argument("--dates", help="comma-separated dates to check instead of 22-25 Dec")
-    a = ap.parse_args()
+class _Lock:
+    """Stops the daemon and the 'tickets' command from writing state at the same time."""
+    def __enter__(self):
+        self.f = open(DIR / ".lock", "w")
+        if fcntl:
+            fcntl.flock(self.f, fcntl.LOCK_EX)
 
-    print(datetime.now().strftime("== %Y-%m-%d %H:%M:%S"))
-    if a.test:
-        notify("Test: phone ticket monitor is set up",
-               "If you see this, alerts work. Real alerts will look like this.",
-               priority="urgent", click=PVR_PAGE, tags="tada")
-    dates = a.dates.split(",") if a.dates else DATES
-    if not a.dates and date.today().isoformat() > DATES[-1]:
+    def __exit__(self, *exc):
+        if fcntl:
+            fcntl.flock(self.f, fcntl.LOCK_UN)
+        self.f.close()
+
+
+def run_check(dates=None, dry=False, asked=False):
+    print(datetime.now().strftime("== %Y-%m-%d %H:%M:%S") + (" (status requested)" if asked else ""))
+    dates = dates or DATES
+    if dates is DATES and date.today().isoformat() > DATES[-1]:
         print("All target dates have passed - nothing to do.")
-        return 0
+        return
 
     reachable, hits, day_notes = {"PVR": False, "District": False}, {}, {}
     for day in dates:
@@ -247,60 +255,131 @@ def main():
                 if key not in hits or h["src"] == "District":   # prefer District's seat link
                     hits[key] = h
 
-    if a.dry:
+    if dry:
         for h in sorted(hits.values(), key=lambda h: (h["day"], h["mins"])):
             print(f"  match: {h['day']} {hhmm(h['mins'])} {WANT[h['cinema']][0]} {h['fmt']} {h['status']}")
+        return
+
+    with _Lock():
+        state = json.loads(STATE_FILE.read_text()) if STATE_FILE.exists() else \
+            {"seen": [], "fail_streak": 0, "blocked_sent": False}
+        seen = set(state["seen"])
+
+        if not any(reachable.values()):
+            state["fail_streak"] += 1
+            if state["fail_streak"] >= BLOCKED_ALERT_AFTER and not state["blocked_sent"]:
+                notify("Ticket monitor can't reach PVR or District",
+                       f"{state['fail_streak']} checks in a row failed. Is the phone online?",
+                       priority="default", tags="warning")
+                state["blocked_sent"] = True
+        else:
+            if state["blocked_sent"]:
+                notify("Ticket monitor is working again", "Sources reachable again.",
+                       priority="low", tags="white_check_mark")
+            state["fail_streak"], state["blocked_sent"] = 0, False
+
+        fresh = [h for k, h in hits.items() if k not in seen]
+        seen.update(hits)
+        if fresh:
+            fresh.sort(key=lambda h: (h["day"], h["mins"]))
+            lines = [f"{datetime.fromisoformat(h['day']).strftime('%a %d %b')} {hhmm(h['mins'])} | "
+                     f"{WANT[h['cinema']][0]} | {'IV 3D' if h['fmt'] == 'IV3D' else '3D'} | {h['status']}"
+                     for h in fresh]
+            notify(f"BOOKING OPEN: Avengers Doomsday ({len(fresh)} new show{'s' if len(fresh) > 1 else ''})",
+                   "\n".join(lines[:15]) + ("\n..." if len(lines) > 15 else ""),
+                   priority="urgent", click=fresh[0]["link"], tags="rotating_light,tickets")
+
+        # --- hourly status (or on request)
+        now = datetime.now()
+        state["checks"] = state.get("checks", 0) + 1
+        state["failed_checks"] = state.get("failed_checks", 0) + (0 if all(reachable.values()) else 1)
+        last = state.get("last_status")
+        if asked or not last or (now - datetime.fromisoformat(last)).total_seconds() >= (STATUS_EVERY_MIN - 5) * 60:
+            n_found = len(seen)
+            title = (f"Ticket monitor: {n_found} matching show{'s' if n_found != 1 else ''} found so far"
+                     if n_found else "Ticket monitor OK - no matching shows yet")
+            if state["failed_checks"]:
+                title = f"Ticket monitor: {state['failed_checks']} of {state['checks']} checks had errors"
+            body = [f"{state['checks']} checks since last status, latest {now.strftime('%I:%M %p').lstrip('0')}"]
+            body += [f"{datetime.fromisoformat(d).strftime('%d %b')}: " + " | ".join(v) for d, v in day_notes.items()]
+            notify(title, "\n".join(body), priority="default" if asked else "low",
+                   tags="information_source", click=PVR_PAGE)
+            state["last_status"] = now.isoformat(timespec="seconds")
+            state["checks"], state["failed_checks"] = 0, 0
+
+        state["seen"] = sorted(seen)
+        state["last_run"] = now.isoformat(timespec="seconds")
+        STATE_FILE.write_text(json.dumps(state, indent=1) + "\n")
+
+
+def is_status_request(ev):
+    return (ev.get("event") == "message" and not ev.get("title")
+            and (ev.get("message") or "").strip().lower() in ("status", "status?", "?"))
+
+
+def daemon(dates=None, interval=CHECK_EVERY_MIN * 60):
+    """Always-on mode: check every 10 min and answer 'status' messages from ntfy immediately."""
+    sys.stdout = sys.stderr = _AppendLog()
+    PID_FILE.write_text(str(os.getpid()))
+    print(datetime.now().strftime("== %Y-%m-%d %H:%M:%S daemon started"))
+    t = topic()
+    since = SINCE_FILE.read_text().strip() if SINCE_FILE.exists() else str(int(time.time()))
+    next_check = time.monotonic()
+
+    def maybe_check():
+        nonlocal next_check
+        if time.monotonic() >= next_check:
+            next_check = time.monotonic() + interval
+            run_check(dates)
+            trim_log()
+            if not dates and date.today().isoformat() > DATES[-1]:
+                print("All dates passed - daemon exiting.")
+                subprocess.run(["termux-wake-unlock"], check=False)
+                sys.exit(0)
+
+    while True:
+        maybe_check()
+        if not t:
+            time.sleep(30)
+            continue
+        try:
+            req = urllib.request.Request(f"https://ntfy.sh/{t}/json?since={since}", headers={"User-Agent": UA})
+            with urllib.request.urlopen(req, timeout=100) as stream:   # ntfy sends a keepalive every ~45 s
+                for raw in stream:
+                    try:
+                        ev = json.loads(raw)
+                    except ValueError:
+                        continue
+                    if ev.get("event") == "message":
+                        since = ev["id"]
+                        SINCE_FILE.write_text(since)
+                        if is_status_request(ev):
+                            run_check(dates, asked=True)
+                    maybe_check()
+        except Exception as e:
+            print(f"ntfy stream dropped ({e}); reconnecting")
+            time.sleep(15)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--test", action="store_true", help="send a test notification")
+    ap.add_argument("--dry", action="store_true", help="no alerts, no state changes")
+    ap.add_argument("--status", action="store_true", help="check now and send a status notification")
+    ap.add_argument("--daemon", action="store_true", help="run forever: check every 10 min, answer 'status' instantly")
+    ap.add_argument("--dates", help="comma-separated dates to check instead of 22-25 Dec")
+    ap.add_argument("--interval", type=int, default=CHECK_EVERY_MIN * 60, help=argparse.SUPPRESS)
+    a = ap.parse_args()
+    dates = a.dates.split(",") if a.dates else None
+
+    if a.daemon:
+        daemon(dates, a.interval)
         return 0
-
-    state = json.loads(STATE_FILE.read_text()) if STATE_FILE.exists() else \
-        {"seen": [], "fail_streak": 0, "blocked_sent": False}
-    seen = set(state["seen"])
-
-    if not any(reachable.values()):
-        state["fail_streak"] += 1
-        if state["fail_streak"] >= BLOCKED_ALERT_AFTER and not state["blocked_sent"]:
-            notify("Ticket monitor can't reach PVR or District",
-                   f"{state['fail_streak']} runs in a row failed. Is the phone online?",
-                   priority="default", tags="warning")
-            state["blocked_sent"] = True
-    else:
-        if state["blocked_sent"]:
-            notify("Ticket monitor is working again", "Sources reachable again.",
-                   priority="low", tags="white_check_mark")
-        state["fail_streak"], state["blocked_sent"] = 0, False
-
-    fresh = [h for k, h in hits.items() if k not in seen]
-    seen.update(hits)
-    if fresh:
-        fresh.sort(key=lambda h: (h["day"], h["mins"]))
-        lines = [f"{datetime.fromisoformat(h['day']).strftime('%a %d %b')} {hhmm(h['mins'])} | "
-                 f"{WANT[h['cinema']][0]} | {'IV 3D' if h['fmt'] == 'IV3D' else '3D'} | {h['status']}"
-                 for h in fresh]
-        notify(f"BOOKING OPEN: Avengers Doomsday ({len(fresh)} new show{'s' if len(fresh) > 1 else ''})",
-               "\n".join(lines[:15]) + ("\n..." if len(lines) > 15 else ""),
-               priority="urgent", click=fresh[0]["link"], tags="rotating_light,tickets")
-
-    # --- hourly status
-    now = datetime.now()
-    state["checks"] = state.get("checks", 0) + 1
-    state["failed_checks"] = state.get("failed_checks", 0) + (0 if all(reachable.values()) else 1)
-    last = state.get("last_status")
-    asked = a.status or status_requested(state)
-    if asked or not last or (now - datetime.fromisoformat(last)).total_seconds() >= (STATUS_EVERY_MIN - 5) * 60:
-        n_found = len(seen)
-        title = (f"Ticket monitor: {n_found} matching show{'s' if n_found != 1 else ''} found so far"
-                 if n_found else "Ticket monitor OK - no matching shows yet")
-        if state["failed_checks"]:
-            title = f"Ticket monitor: {state['failed_checks']} of {state['checks']} checks had errors"
-        body = [f"{state['checks']} checks since last status, latest {now.strftime('%I:%M %p').lstrip('0')}"]
-        body += [f"{datetime.fromisoformat(d).strftime('%d %b')}: " + " | ".join(v) for d, v in day_notes.items()]
-        notify(title, "\n".join(body), priority="default" if asked else "low", tags="information_source", click=PVR_PAGE)
-        state["last_status"] = now.isoformat(timespec="seconds")
-        state["checks"], state["failed_checks"] = 0, 0
-
-    state["seen"] = sorted(seen)
-    state["last_run"] = datetime.now().isoformat(timespec="seconds")
-    STATE_FILE.write_text(json.dumps(state, indent=1) + "\n")
+    if a.test:
+        notify("Test: phone ticket monitor is set up",
+               "If you see this, alerts work. Real alerts will look like this.",
+               priority="urgent", click=PVR_PAGE, tags="tada")
+    run_check(dates, dry=a.dry, asked=a.status)
     return 0
 
 

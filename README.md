@@ -36,7 +36,7 @@ GitHub's scheduler often runs late (sometimes 10–20 min under load). For a clo
 
 ## Phone version (what's actually used)
 
-District and PVR block GitHub's and Cloudflare's servers (HTTP 403), but answer a phone's normal connection. So the monitor runs on an Android phone in Termux, every ~7-8 minutes (two checks per 15-min Android job) plus an hourly quiet status, checking PVR's own API and District. See `phone/`.
+District and PVR block GitHub's and Cloudflare's servers (HTTP 403), but answer a phone's normal connection. So the monitor runs on an Android phone in Termux, every 10 minutes (an always-on checker, restarted by a 15-min Android watchdog job if needed) plus an hourly quiet status, checking PVR's own API and District. See `phone/`.
 
 1. Install **Termux** and **Termux:API** from F-Droid (both from the same place; the Play Store Termux is outdated). Open Termux:API once.
 2. In Termux run:
@@ -46,6 +46,6 @@ District and PVR block GitHub's and Cloudflare's servers (HTTP 403), but answer 
    Enter your ntfy topic when asked. It sends a test notification and schedules the check.
 3. Android Settings → Apps → Termux → Battery → **Unrestricted** (so Android doesn't delay the checks).
 
-Status any time: type `tickets` in Termux (instant), or send the message `status` to your topic from the ntfy app (reply within ~8 min).
+Status any time: type `tickets` in Termux (instant), or send the message `status` to your topic from the ntfy app (reply within ~10-20 s).
 
-Log: `cat ~/avengers/log.txt`. Stop after 25 Dec: `termux-job-scheduler --cancel --job-id 4242`.
+Log: `cat ~/avengers/log.txt`. Stop after 25 Dec: `tickets-stop`.
