@@ -36,7 +36,7 @@ GitHub's scheduler often runs late (sometimes 10–20 min under load). For a clo
 
 ## Phone version (what's actually used)
 
-District and PVR block GitHub's and Cloudflare's servers (HTTP 403), but answer a phone's normal connection. So the monitor runs on an Android phone in Termux, every ~15 minutes, checking PVR's own API and District. See `phone/`.
+District and PVR block GitHub's and Cloudflare's servers (HTTP 403), but answer a phone's normal connection. So the monitor runs on an Android phone in Termux, every ~7-8 minutes (two checks per 15-min Android job) plus an hourly quiet status, checking PVR's own API and District. See `phone/`.
 
 1. Install **Termux** and **Termux:API** from F-Droid (both from the same place; the Play Store Termux is outdated). Open Termux:API once.
 2. In Termux run:

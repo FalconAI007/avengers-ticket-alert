@@ -25,6 +25,7 @@ from pathlib import Path
 DATES = ["2026-12-22", "2026-12-23", "2026-12-24", "2026-12-25"]
 EARLIEST, LATEST = 9 * 60, 20 * 60
 BLOCKED_ALERT_AFTER = 3
+STATUS_EVERY_MIN = 60      # quiet "still running" summary this often
 
 HOME = Path.home()
 DIR = Path(__file__).resolve().parent
@@ -199,7 +200,7 @@ def main():
         print("All target dates have passed - nothing to do.")
         return 0
 
-    reachable, hits = {"PVR": False, "District": False}, {}
+    reachable, hits, day_notes = {"PVR": False, "District": False}, {}, {}
     for day in dates:
         for src, fn in (("PVR", check_pvr), ("District", check_district)):
             try:
@@ -208,6 +209,13 @@ def main():
                 ok, note, found = False, f"error {e}", []
             print(f"{src} {day}: {'ok' if ok else 'FAIL'} - {note}, {len(found)} match")
             reachable[src] |= ok
+            if not ok:
+                short = "FAILED"
+            elif src == "PVR":
+                short = f"{len(found)} yours" if "Record found" in note else "not open yet"
+            else:
+                short = f"{note.split()[0]} shows, {len(found)} yours"
+            day_notes.setdefault(day, []).append(f"{src} {short}")
             for h in found:
                 key = f"{h['cinema']}|{h['day']}|{h['mins']}|{h['fmt']}"
                 if key not in hits or h["src"] == "District":   # prefer District's seat link
@@ -245,6 +253,23 @@ def main():
         notify(f"BOOKING OPEN: Avengers Doomsday ({len(fresh)} new show{'s' if len(fresh) > 1 else ''})",
                "\n".join(lines[:15]) + ("\n..." if len(lines) > 15 else ""),
                priority="urgent", click=fresh[0]["link"], tags="rotating_light,tickets")
+
+    # --- hourly status
+    now = datetime.now()
+    state["checks"] = state.get("checks", 0) + 1
+    state["failed_checks"] = state.get("failed_checks", 0) + (0 if all(reachable.values()) else 1)
+    last = state.get("last_status")
+    if not last or (now - datetime.fromisoformat(last)).total_seconds() >= (STATUS_EVERY_MIN - 5) * 60:
+        n_found = len(seen)
+        title = (f"Ticket monitor: {n_found} matching show{'s' if n_found != 1 else ''} found so far"
+                 if n_found else "Ticket monitor OK - no matching shows yet")
+        if state["failed_checks"]:
+            title = f"Ticket monitor: {state['failed_checks']} of {state['checks']} checks had errors"
+        body = [f"{state['checks']} checks since last status, latest {now.strftime('%I:%M %p').lstrip('0')}"]
+        body += [f"{datetime.fromisoformat(d).strftime('%d %b')}: " + " | ".join(v) for d, v in day_notes.items()]
+        notify(title, "\n".join(body), priority="low", tags="information_source", click=PVR_PAGE)
+        state["last_status"] = now.isoformat(timespec="seconds")
+        state["checks"], state["failed_checks"] = 0, 0
 
     state["seen"] = sorted(seen)
     state["last_run"] = datetime.now().isoformat(timespec="seconds")

@@ -20,19 +20,25 @@ if [ ! -s "$HOME/.ntfy_topic" ]; then
   chmod 600 "$HOME/.ntfy_topic"
 fi
 
-# Wrapper the scheduler runs; keeps the last ~500 log lines.
+# Wrapper the scheduler runs every 15 min (Android's minimum). It checks now and
+# again ~7.5 min later, holding a wake lock in between so the phone doesn't sleep
+# through the wait -> a check roughly every 7-8 minutes. Keeps the last ~600 log lines.
 cat > "$APP/run.sh" <<EOF
 #!/data/data/com.termux/files/usr/bin/bash
 cd "$APP"
+termux-wake-lock
 python ticket_check.py >> log.txt 2>&1
-tail -n 500 log.txt > log.tmp && mv log.tmp log.txt
+sleep 450
+python ticket_check.py >> log.txt 2>&1
+termux-wake-unlock
+tail -n 600 log.txt > log.tmp && mv log.tmp log.txt
 EOF
 chmod +x "$APP/run.sh"
 
 echo "== First run (sends a test notification)"
 python "$APP/ticket_check.py" --test
 
-echo "== Scheduling a check every 15 minutes (survives reboots)"
+echo "== Scheduling: job every 15 min, 2 checks per job (survives reboots)"
 termux-job-scheduler --job-id 4242 --script "$APP/run.sh" \
   --period-ms 900000 --persisted true --network any
 termux-job-scheduler --pending
